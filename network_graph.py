@@ -189,7 +189,11 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
     </label>
     <label style="font-size:13px;">展示方法：
       <select id="viewMode">
-        <option value="network" selected>网络图</option>
+        <option value="cooccurrence" selected>共发生网络图</option>
+        <option value="venn">网络韦恩图</option>
+        <option value="correlation">相关性网络图</option>
+        <option value="circle">圈圈网络图</option>
+        <option value="network">扩展网络图</option>
         <option value="hive">蜂巢图</option>
         <option value="chord">和弦图</option>
         <option value="arc">弧形图</option>
@@ -219,7 +223,8 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
     let layoutMode = 'force';
     let useCountColorMode = true;
     let globalNodeSizeFactor = 1.0;
-    let viewMode = 'network';
+    let viewMode = 'cooccurrence';
+    let correlationFloor = 0;
 
     function nodeSizeByMode(value, mode, minSize=9, maxSize=68) {
       if (!value || value <= 0) return minSize;
@@ -413,7 +418,25 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
       return { labels: nodes.map(n=>n.id), matrix };
     }
 
+    function buildVennStats(data) {
+      const topNodes = [...data.nodes].sort((a,b)=>b.count-a.count).slice(0, 3);
+      if (topNodes.length < 2) return null;
+      const edgeMap = new Map();
+      data.edges.forEach(e => {
+        const k = [e.source, e.target].sort().join('|||');
+        edgeMap.set(k, e.count);
+      });
+      const getPair = (a, b) => edgeMap.get([a, b].sort().join('|||')) || 0;
+      const [a, b, c] = topNodes;
+      const ab = getPair(a.id, b.id);
+      const ac = c ? getPair(a.id, c.id) : 0;
+      const bc = c ? getPair(b.id, c.id) : 0;
+      const abc = c ? Math.min(ab, ac, bc) : 0;
+      return { topNodes, ab, ac, bc, abc };
+    }
+
     function getPositionsByLayoutMode(data) {
+      if (viewMode === 'circle') return chordLayout(data.nodes);
       if (viewMode === 'chord') return chordLayout(data.nodes);
       if (viewMode === 'hive') return hiveLayout(data.nodes);
       if (viewMode === 'arc') return arcLineLayout(data.nodes);
@@ -441,6 +464,28 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
         } else {
           n.size = nodeSizeByMode(n.count, nodeScaleMode) * globalNodeSizeFactor;
         }
+      });
+    }
+
+    function applyCorrelationOnEdges(data) {
+      if (viewMode !== 'correlation') {
+        data.edges.forEach(e => {
+          e.display_width = e.width;
+          e.display_color = e.color || 'rgba(204,102,51,0.42)';
+          e.display_score = null;
+        });
+        return;
+      }
+      const nodeCountMap = new Map(data.nodes.map(n => [n.id, Math.max(1, n.count)]));
+      data.edges.forEach(e => {
+        const a = nodeCountMap.get(e.source) || 1;
+        const b = nodeCountMap.get(e.target) || 1;
+        const score = e.count / Math.sqrt(a * b);
+        const norm = Math.min(1, Math.max(0, score));
+        e.display_score = score;
+        e.display_width = 1 + norm * 8;
+        const alpha = 0.2 + norm * 0.75;
+        e.display_color = `rgba(220,38,38,${alpha.toFixed(3)})`;
       });
     }
 
@@ -479,6 +524,49 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
     function render(data) {
       applyNodeColorsByCount();
       applyNodeScale();
+      applyCorrelationOnEdges(data);
+
+      if (viewMode === 'venn') {
+        const stats = buildVennStats(data);
+        if (!stats) {
+          Plotly.newPlot('chart', [], {title: '网络韦恩图：数据不足（至少需要2个位点）'}, {responsive:true, displaylogo:false});
+          return;
+        }
+        const circles = [
+          {x: -0.28, y: 0.08, fill: 'rgba(59,130,246,0.30)', node: stats.topNodes[0]},
+          {x:  0.28, y: 0.08, fill: 'rgba(249,115,22,0.30)', node: stats.topNodes[1]},
+          {x:  0.00, y: -0.26, fill: 'rgba(16,185,129,0.30)', node: stats.topNodes[2]},
+        ].filter(v => !!v.node);
+
+        const shapes = circles.map((c) => ({
+          type: 'circle', xref: 'x', yref: 'y',
+          x0: c.x - 0.42, x1: c.x + 0.42, y0: c.y - 0.42, y1: c.y + 0.42,
+          fillcolor: c.fill, line: {color: 'rgba(31,41,55,0.60)', width: 1.5},
+        }));
+
+        const labels = circles.map((c) => ({
+          x: c.x, y: c.y + 0.44, text: `${c.node.id} (${c.node.count})`,
+          showarrow: false, font: {size: 13, color: '#111827'}
+        }));
+
+        const pairTexts = [
+          {x: 0.00, y: 0.22, text: `A∩B: ${stats.ab}`},
+          {x: -0.15, y: -0.08, text: `A∩C: ${stats.ac}`},
+          {x: 0.15, y: -0.08, text: `B∩C: ${stats.bc}`},
+        ];
+        if (stats.topNodes.length === 3) pairTexts.push({x: 0.00, y: 0.02, text: `A∩B∩C: ${stats.abc}`});
+
+        Plotly.newPlot('chart', [{
+          x: pairTexts.map(v => v.x), y: pairTexts.map(v => v.y), mode: 'text', type: 'scatter',
+          text: pairTexts.map(v => v.text), textfont: {size: 14, color: '#1f2937'}, hoverinfo: 'skip', showlegend: false
+        }], {
+          title: '网络韦恩图（Top3 高频位点交集概览）',
+          xaxis: {visible: false, range: [-1.1, 1.1]},
+          yaxis: {visible: false, range: [-1.1, 1.1], scaleanchor: 'x', scaleratio: 1},
+          margin: {l:40,r:40,t:70,b:40}, shapes, annotations: labels
+        }, {responsive:true, displaylogo:false});
+        return;
+      }
 
       if (viewMode === 'heatmap') {
         const hm = buildHeatmapData(data);
@@ -499,11 +587,16 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
       }
 
       const positions = getPositionsByLayoutMode(data);
-      const needDisperse = viewMode === 'network' || viewMode === 'hive' || viewMode === 'chord';
+      const needDisperse = ['network','cooccurrence','hive','chord','circle','correlation'].includes(viewMode);
       const dispersed = needDisperse ? resolveNodeOverlap(positions, data.nodes, 70) : positions;
-      if (layoutMode === 'force' && viewMode === 'network') data.positions = dispersed;
+      if (layoutMode === 'force' && ['network','cooccurrence','correlation'].includes(viewMode)) data.positions = dispersed;
 
-      const edgeShapes = data.edges.map((e, i) => {
+      const visibleEdges = data.edges.filter(e => {
+        if (viewMode !== 'correlation') return true;
+        return (e.display_score || 0) >= correlationFloor;
+      });
+
+      const edgeShapes = visibleEdges.map((e, i) => {
         const x0 = dispersed[e.source][0], y0 = dispersed[e.source][1];
         const x1 = dispersed[e.target][0], y1 = dispersed[e.target][1];
         if (viewMode === 'arc') {
@@ -517,14 +610,32 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
             layer: 'below'
           };
         }
-        return { type: 'line', x0, y0, x1, y1, line: {color: e.color || 'rgba(204,102,51,0.42)', width: e.width}, layer: 'below' };
+        if (viewMode === 'circle') {
+          const mx = (x0 + x1) / 2;
+          const my = (y0 + y1) / 2;
+          const vx = x1 - x0;
+          const vy = y1 - y0;
+          const len = Math.sqrt(vx * vx + vy * vy) + 1e-6;
+          const nx = -vy / len;
+          const ny = vx / len;
+          const curv = 0.10 + Math.min(0.25, len * 0.15);
+          const cx = mx + nx * curv;
+          const cy = my + ny * curv;
+          return {
+            type: 'path',
+            path: `M ${x0},${y0} Q ${cx},${cy} ${x1},${y1}`,
+            line: {color: e.display_color || e.color || 'rgba(204,102,51,0.42)', width: e.display_width || e.width},
+            layer: 'below'
+          };
+        }
+        return { type: 'line', x0, y0, x1, y1, line: {color: e.display_color || e.color || 'rgba(204,102,51,0.42)', width: e.display_width || e.width}, layer: 'below' };
       });
 
       const edgeHoverTrace = {
-        x: data.edges.map(e => (dispersed[e.source][0] + dispersed[e.target][0]) / 2),
-        y: data.edges.map(e => (dispersed[e.source][1] + dispersed[e.target][1]) / 2),
+        x: visibleEdges.map(e => (dispersed[e.source][0] + dispersed[e.target][0]) / 2),
+        y: visibleEdges.map(e => (dispersed[e.source][1] + dispersed[e.target][1]) / 2),
         mode: 'markers', type: 'scatter', hovertemplate: '%{text}<extra></extra>',
-        text: data.edges.map((e,i) => `[${i}] ${e.source} ↔ ${e.target}<br>共现数量: ${e.count}<br>宽度: ${e.width}`),
+        text: visibleEdges.map((e,i) => `[${i}] ${e.source} ↔ ${e.target}<br>共现数量: ${e.count}<br>${viewMode==='correlation' ? '相关性: '+(e.display_score||0).toFixed(3) : '宽度: '+(e.display_width||e.width).toFixed(2)}`),
         marker: {size: 12, opacity: 0}, showlegend: false
       };
 
@@ -538,7 +649,7 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
       };
 
       Plotly.newPlot('chart', [nodeTrace, edgeHoverTrace], {
-        title: `病毒突变位点共现图（模式: ${viewMode} ｜ 节点缩放: ${nodeScaleMode} ｜ 布局: ${layoutMode}）`,
+        title: `病毒突变位点图（模式: ${viewMode} ｜ 节点缩放: ${nodeScaleMode} ｜ 布局: ${layoutMode}）`,
         paper_bgcolor: '#ffffff', plot_bgcolor: '#ffffff',
         xaxis: {showgrid: true, gridcolor: '#efefef', zeroline: false},
         yaxis: {showgrid: true, gridcolor: '#efefef', zeroline: false, scaleanchor: 'x', scaleratio: 1},
@@ -552,7 +663,7 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
 
         if (pt.curveNumber === 1) { // 线条中点trace
           selectedEdgeIndex = pt.pointIndex;
-          const edge = currentData.edges[selectedEdgeIndex];
+          const edge = visibleEdges[selectedEdgeIndex];
           document.getElementById('selectedEdgeInfo').textContent = `已选中线条: ${edge.source} ↔ ${edge.target}`;
           document.getElementById('edgeWidth').value = edge.width;
           document.getElementById('edgeColor').value = rgbaToHex(edge.color || 'rgba(204,102,51,0.42)');
@@ -583,11 +694,20 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
         alert('请先点击一条线（线段中点区域）再调整颜色和粗细。');
         return;
       }
+      const visibleEdges = currentData.edges.filter(e => {
+        if (viewMode !== 'correlation') return true;
+        return (e.display_score || 0) >= correlationFloor;
+      });
+      const targetEdge = visibleEdges[selectedEdgeIndex];
+      if (!targetEdge) {
+        alert('当前筛选条件下没有可编辑的线条。');
+        return;
+      }
       const colorHex = document.getElementById('edgeColor').value;
       const widthVal = Number(document.getElementById('edgeWidth').value);
       const r = parseInt(colorHex.slice(1,3),16), g = parseInt(colorHex.slice(3,5),16), b = parseInt(colorHex.slice(5,7),16);
-      currentData.edges[selectedEdgeIndex].color = `rgba(${r},${g},${b},0.75)`;
-      currentData.edges[selectedEdgeIndex].width = widthVal;
+      targetEdge.color = `rgba(${r},${g},${b},0.75)`;
+      targetEdge.width = widthVal;
       applyGlobalNodeSizeFromControls();
     }
 
@@ -625,6 +745,7 @@ def write_plotly_html(graph: dict, output_path: Path) -> None:
 
     document.getElementById('viewMode').addEventListener('change', (e) => {
       viewMode = e.target.value;
+      correlationFloor = viewMode === 'correlation' ? 0.12 : 0;
       render(currentData);
     });
 
