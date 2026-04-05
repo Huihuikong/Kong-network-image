@@ -1,0 +1,1 @@
+# 当前实现直接输出 Plotly.js HTML（通过 CDN 引入 JS），无 Python 第三方依赖。
